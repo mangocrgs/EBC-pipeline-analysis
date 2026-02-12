@@ -1,0 +1,105 @@
+import cv2
+import mediapipe as mp
+import numpy as np
+import pandas as pd
+--- CONFIG ---
+
+VIDEO_PATH = r"C:\Users...\CSUS 1.mp4"
+ROI = (100, 200, 50, 50) # x, y, width, height of sensor
+CALIB_SECONDS = 3 # frames to calibrate EAR threshold
+FPS = 120 # original video FPS
+--- FUNCTIONS ---
+
+def eye_aspect_ratio(landmarks, eye_indices):
+pts = np.array([[landmarks[i].x, landmarks[i].y] for i in eye_indices])
+A = np.linalg.norm(pts[1] - pts[5])
+B = np.linalg.norm(pts[2] - pts[4])
+C = np.linalg.norm(pts[0] - pts[3])
+return (A + B) / (2.0 * C)
+
+def yellow_light_on(frame, roi):
+x, y, w, h = roi
+sensor = frame[y:y+h, x:x+w]
+hsv = cv2.cvtColor(sensor, cv2.COLOR_BGR2HSV)
+lower_yellow = np.array([20, 100, 100])
+upper_yellow = np.array([30, 255, 255])
+mask = cv2.inRange(hsv, lower_yellow, upper_yellow)
+return np.any(mask > 0)
+--- INITIALIZE ---
+
+cap = cv2.VideoCapture(VIDEO_PATH)
+frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+print(f"Video: {frame_count} frames, {FPS} FPS")
+
+mp_face_mesh = mp.solutions.face_mesh
+face_mesh = mp_face_mesh.FaceMesh(refine_landmarks=True)
+LEFT_EYE = [33, 160, 158, 133, 153, 144]
+RIGHT_EYE = [362, 385, 387, 263, 373, 380]
+
+calib_frames = int(CALIB_SECONDS * FPS)
+calib_ears = []
+rows = []
+
+blink_counter = 0
+blink_state = 0 # 0=not blinking, 1=blinking
+blink_onset = None
+frame_idx = 0
+--- PROCESS FRAMES ---
+
+while True:
+ret, frame = cap.read()
+if not ret:
+break
+
+yellow_on = yellow_light_on(frame, ROI)
+
+ear = None
+rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+results = face_mesh.process(rgb)
+
+if results.multi_face_landmarks:
+    landmarks = results.multi_face_landmarks[0]
+    left_ear = eye_aspect_ratio(landmarks.landmark, LEFT_EYE)
+    right_ear = eye_aspect_ratio(landmarks.landmark, RIGHT_EYE)
+    ear = (left_ear + right_ear) / 2.0
+    if frame_idx < calib_frames:
+        calib_ears.append(ear)
+
+if frame_idx == calib_frames:
+    EAR_mean = np.mean(calib_ears)
+    blink_threshold = EAR_mean * 0.8
+    print(f"Calibrated blink threshold: {blink_threshold:.3f}")
+
+# --- BLINK DETECTION ---
+if yellow_on and ear is not None and frame_idx >= calib_frames:
+    if ear < blink_threshold:
+        if blink_state == 0:
+            blink_state = 1
+            blink_onset = frame_idx
+        blink_counter += 1
+    else:
+        if blink_state == 1:
+            blink_peak = blink_onset + blink_counter // 2
+            blink_end = frame_idx - 1
+            rows.append({
+                "yellow_on_frame": blink_onset,
+                "blink_onset_frame": blink_onset,
+                "blink_peak_frame": blink_peak,
+                "blink_end_frame": blink_end
+            })
+            blink_state = 0
+            blink_counter = 0
+
+# --- DEBUG OUTPUT ---
+if frame_idx % 500 == 0:
+    print(f"[{frame_idx}] processed frames, yellow_on={yellow_on}, EAR={ear}")
+
+frame_idx += 1
+
+cap.release()
+face_mesh.close()
+--- SAVE CSV ---
+
+df = pd.DataFrame(rows)
+df.to_csv("blinks.csv", index=False)
+print("✅ Blink CSV saved: blinks.csv")
